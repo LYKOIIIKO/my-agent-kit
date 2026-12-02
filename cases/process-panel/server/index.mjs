@@ -169,6 +169,7 @@ export function createApp({
   const app = Fastify({ logger: false });
   let discoveryInFlight;
   const confirmedStopped = new Set();
+  const startingRows = new Set();
   const startupAttempts = new Map();
   app.register(fastifyStatic, { root: staticRoot, prefix: '/' });
   app.addHook('onRequest', async (request, reply) => {
@@ -241,9 +242,11 @@ export function createApp({
     if (!launchIdPattern.test(request.params.id)
       || keys.some((key) => !['cwd', 'args', 'env'].includes(key))
       || !validateStartSettings(body)
-      || !confirmedStopped.has(request.params.id)) {
+      || !confirmedStopped.has(request.params.id)
+      || startingRows.has(request.params.id)) {
       return reply.code(400).send({ message: 'Запуск требует подтверждённую остановленную строку и корректные настройки.' });
     }
+    startingRows.add(request.params.id);
     const attemptId = randomUUID();
     const attempt = { rowId: request.params.id, pid: 0, status: 'running', message: '' };
     startupAttempts.set(attemptId, attempt);
@@ -255,6 +258,7 @@ export function createApp({
           onExit: ({ message }) => {
             if (attempt.status === 'running') {
               attempt.status = 'failed';
+              confirmedStopped.add(attempt.rowId);
               attempt.message = actionErrorMessage(new Error(message), 'Не удалось запустить проект.');
             }
           },
@@ -275,8 +279,11 @@ export function createApp({
       };
     } catch (error) {
       startupAttempts.delete(attemptId);
+      confirmedStopped.add(request.params.id);
       app.log.error(error);
       return reply.code(500).send({ message: actionErrorMessage(error, 'Не удалось запустить проект.') });
+    } finally {
+      startingRows.delete(request.params.id);
     }
   });
   app.get('/api/launches/:id/start-status/:attemptId', async (request, reply) => {

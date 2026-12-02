@@ -23,6 +23,7 @@ const stoppedRows = new Map<string, Launch>();
 const pendingStarts = new Map<string, PendingStart>();
 const startupAttemptsByRow = new Map<string, StartupAttempt>();
 const rowSnapshots = new Map<string, Launch>();
+const restartIdsByRow = new Map<string, string>();
 const physicalRowIds = new Map<string, string>();
 const projectNamesByRow = new Map<string, string>();
 const settingsByRow = reactive<Record<string, LaunchSettings>>({});
@@ -156,6 +157,7 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
     const stopped = { ...launch, status: 'stopped' as const, ports: [] };
     stoppedRows.set(launch.rowId, stopped);
     startupAttemptsByRow.delete(launch.rowId);
+    restartIdsByRow.set(launch.rowId, launch.id);
     rowSnapshots.set(launch.rowId, stopped);
     launches.value = launches.value.map((item) => item.rowId === launch.rowId ? stopped : item);
     confirmingId.value = '';
@@ -175,7 +177,8 @@ async function startLaunch(launch: Launch) {
   delete actionErrors.value[launch.rowId];
   try {
     if (!settings.cwd.trim()) throw new Error('Укажите рабочую папку проекта.');
-    const response = await fetch(`/api/launches/${encodeURIComponent(launch.id)}/start`, {
+    const restartId = restartIdsByRow.get(launch.rowId) ?? launch.id;
+    const response = await fetch(`/api/launches/${encodeURIComponent(restartId)}/start`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cwd: settings.cwd.trim(), args: parseArguments(settings.args), env: parseEnvironment(settings.env) }),
     });
@@ -184,7 +187,8 @@ async function startLaunch(launch: Launch) {
       throw new Error(result.message ?? 'Не удалось запустить проект.');
     }
     pendingStarts.set(launch.rowId, { pid: result.pid, launchId: launch.id, attemptId: result.attemptId });
-    if (result.attemptId) startupAttemptsByRow.set(launch.rowId, { launchId: launch.id, attemptId: result.attemptId });
+    if (result.attemptId) startupAttemptsByRow.set(launch.rowId, { launchId: restartId, attemptId: result.attemptId });
+    restartIdsByRow.set(launch.rowId, restartId);
     const running = {
       ...launch,
       name: result.projectName?.trim() || launch.name,

@@ -221,6 +221,11 @@ test('exposes a delayed startup failure through its attempt status', async () =>
   });
   assert.equal(status.statusCode, 200);
   assert.deepEqual(status.json(), { status: 'failed', message: 'npm run dev завершился сразу (код 7).\\nstderr:\\nlate fixture failure' });
+  const retry = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start', headers,
+    payload: { cwd: 'C:\\work', args: [], env: {} },
+  });
+  assert.equal(retry.statusCode, 200);
   await app.close();
 });
 
