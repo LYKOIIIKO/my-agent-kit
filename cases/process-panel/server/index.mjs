@@ -217,8 +217,11 @@ export function createApp({
       }
       if (result?.status !== 'stopped') throw new Error('Остановка не подтверждена.');
       confirmedStopped.add(request.params.id);
+      const requestPid = Number(String(request.params.id).split('-', 1)[0]);
       for (const attempt of startupAttempts.values()) {
-        if (attempt.rowId === request.params.id && attempt.status === 'running') attempt.status = 'stopped';
+        if ((attempt.rowId === request.params.id || attempt.pid === requestPid) && attempt.status === 'running') {
+          attempt.status = 'stopped';
+        }
       }
       return { status: 'stopped' };
     } catch (error) {
@@ -242,7 +245,7 @@ export function createApp({
       return reply.code(400).send({ message: 'Запуск требует подтверждённую остановленную строку и корректные настройки.' });
     }
     const attemptId = randomUUID();
-    const attempt = { rowId: request.params.id, status: 'running', message: '' };
+    const attempt = { rowId: request.params.id, pid: 0, status: 'running', message: '' };
     startupAttempts.set(attemptId, attempt);
     try {
       const result = await start(
@@ -261,6 +264,7 @@ export function createApp({
         throw new Error('Запуск не подтверждён.');
       }
       if (!result.attemptId) startupAttempts.delete(attemptId);
+      if (result.attemptId) attempt.pid = result.pid;
       confirmedStopped.delete(request.params.id);
       return {
         status: 'started',

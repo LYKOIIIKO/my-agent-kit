@@ -11,6 +11,7 @@ type Launch = {
 
 type LaunchSettings = { cwd: string; args: string; env: string };
 type PendingStart = { pid: number; launchId: string; attemptId?: string };
+type StartupAttempt = { launchId: string; attemptId: string };
 
 const launches = ref<Launch[]>([]);
 const loading = ref(true);
@@ -20,6 +21,7 @@ const busyId = ref('');
 const confirmingId = ref('');
 const stoppedRows = new Map<string, Launch>();
 const pendingStarts = new Map<string, PendingStart>();
+const startupAttemptsByRow = new Map<string, StartupAttempt>();
 const physicalRowIds = new Map<string, string>();
 const projectNamesByRow = new Map<string, string>();
 const settingsByRow = reactive<Record<string, LaunchSettings>>({});
@@ -65,11 +67,10 @@ async function refresh() {
       return rows;
     }, []);
     launches.value = [...active, ...stoppedRows.values()];
-    const failedStarts = await Promise.all([...pendingStarts.entries()].map(async ([rowId, start]) => {
-      if (!start.attemptId) return null;
+    const failedStarts = await Promise.all([...startupAttemptsByRow.entries()].map(async ([rowId, attempt]) => {
       try {
         const response = await fetch(
-          `/api/launches/${encodeURIComponent(start.launchId)}/start-status/${encodeURIComponent(start.attemptId)}`,
+          `/api/launches/${encodeURIComponent(attempt.launchId)}/start-status/${encodeURIComponent(attempt.attemptId)}`,
           { cache: 'no-store' },
         );
         if (!response.ok) return null;
@@ -81,6 +82,7 @@ async function refresh() {
     }));
     for (const failed of failedStarts) {
       if (!failed) continue;
+      startupAttemptsByRow.delete(failed.rowId);
       pendingStarts.delete(failed.rowId);
       const current = stoppedRows.get(failed.rowId) ?? launches.value.find((item) => item.rowId === failed.rowId);
       if (current) {
@@ -141,6 +143,7 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
     changeVersion += 1;
     const stopped = { ...launch, status: 'stopped' as const, ports: [] };
     stoppedRows.set(launch.rowId, stopped);
+    startupAttemptsByRow.delete(launch.rowId);
     launches.value = launches.value.map((item) => item.rowId === launch.rowId ? stopped : item);
     confirmingId.value = '';
   } catch (reason) {
@@ -168,6 +171,7 @@ async function startLaunch(launch: Launch) {
       throw new Error(result.message ?? 'Не удалось запустить проект.');
     }
     pendingStarts.set(launch.rowId, { pid: result.pid, launchId: launch.id, attemptId: result.attemptId });
+    if (result.attemptId) startupAttemptsByRow.set(launch.rowId, { launchId: launch.id, attemptId: result.attemptId });
     const running = {
       ...launch,
       name: result.projectName?.trim() || launch.name,

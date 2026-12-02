@@ -241,7 +241,7 @@ test('does not report a user-stopped startup as a failure', async () => {
   });
   const attemptId = started.json().attemptId;
   const stopped = await app.inject({
-    method: 'POST', url: '/api/launches/1234-1700000000000/stop', headers, payload: { mode: 'graceful' },
+    method: 'POST', url: '/api/launches/4321-1800000000000/stop', headers, payload: { mode: 'graceful' },
   });
   assert.equal(stopped.statusCode, 200);
   onExit({ message: 'npm run dev завершился сразу (код 7).' });
