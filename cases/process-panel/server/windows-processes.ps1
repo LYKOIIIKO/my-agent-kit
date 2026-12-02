@@ -45,6 +45,11 @@ $launches = foreach ($root in $processes) {
     }
 }
 
+if (@($launches).Count -eq 0) {
+    ConvertTo-Json -InputObject @() -Compress
+    exit 0
+}
+
 $listeners = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue)
 $result = foreach ($launch in @($launches)) {
     $ports = @($listeners | Where-Object { $_.OwningProcess -in $launch.processIds } |

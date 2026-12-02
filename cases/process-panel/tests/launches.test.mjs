@@ -26,3 +26,73 @@ test('rejects API requests with an unexpected host', async () => {
   assert.equal(response.statusCode, 403);
   await app.close();
 });
+
+test('stops a selected launch through a local JSON mutation', async () => {
+  const calls = [];
+  const app = createApp({
+    inspect: async () => [{ id: '1234-1700000000000', npmPid: 1234, ports: [] }],
+    stop: async (...args) => { calls.push(args); return { status: 'stopped' }; },
+  });
+  const response = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/stop',
+    headers: { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' },
+    payload: { mode: 'graceful' },
+  });
+  assert.equal(response.statusCode, 200);
+  assert.deepEqual(response.json(), { status: 'stopped' });
+  assert.deepEqual(calls, [['1234-1700000000000', { mode: 'graceful' }]]);
+  await app.close();
+});
+
+test('requires explicit confirmation before force stop', async () => {
+  let called = false;
+  const app = createApp({ stop: async () => { called = true; } });
+  const response = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/stop',
+    headers: { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' },
+    payload: { mode: 'force' },
+  });
+  assert.equal(response.statusCode, 400);
+  assert.equal(called, false);
+  await app.close();
+});
+
+test('does not accept a caller supplied pid or command', async () => {
+  let called = false;
+  const app = createApp({ stop: async () => { called = true; } });
+  const response = await app.inject({
+    method: 'POST', url: '/api/launches/9999-1700000000000/stop',
+    headers: { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' },
+    payload: { mode: 'force', confirm: true, pid: 1234, command: 'taskkill /T' },
+  });
+  assert.equal(response.statusCode, 400);
+  assert.equal(called, false);
+  await app.close();
+});
+
+test('keeps force-stop failures as an active launch error', async () => {
+  const app = createApp({ stop: async () => { throw new Error('partial stop'); } });
+  const response = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/stop',
+    headers: { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' },
+    payload: { mode: 'force', confirm: true },
+  });
+  assert.equal(response.statusCode, 500);
+  assert.deepEqual(response.json(), { message: 'Не удалось остановить запуск.' });
+  await app.close();
+});
+
+test('shares one discovery while concurrent list requests are in flight', async () => {
+  let inspections = 0;
+  let release;
+  const pending = new Promise((resolve) => { release = resolve; });
+  const app = createApp({ inspect: async () => { inspections += 1; await pending; return []; } });
+  const first = app.inject({ method: 'GET', url: '/api/launches', headers: { host: '127.0.0.1:4317' } });
+  const second = app.inject({ method: 'GET', url: '/api/launches', headers: { host: '127.0.0.1:4317' } });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(inspections, 1);
+  release();
+  assert.equal((await first).statusCode, 200);
+  assert.equal((await second).statusCode, 200);
+  await app.close();
+});
