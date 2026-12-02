@@ -15,6 +15,14 @@ The repository root holds the shared kit: skills, configuration, and the develop
 
 Write agent-facing files in English. Write each case's `GLOSSARY.md` in Russian.
 
+## Implementation
+
+Before implementing a GitHub issue, read the [implementation workflow](docs/agents/implementation.md).
+
+## Pull requests
+
+Before taking any merge action, read the [pull request rules](docs/agents/pull-requests.md).
+
 ## Agent skills
 
 ### Issue tracker

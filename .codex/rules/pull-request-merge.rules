@@ -1,0 +1,7 @@
+prefix_rule(
+    pattern = [["gh", "gh.exe"], "pr", "merge"],
+    decision = "prompt",
+    justification = "Require the repository owner's approval before merging a pull request.",
+    match = ["gh pr merge 123", "gh.exe pr merge 123 --squash"],
+    not_match = ["gh pr view 123", "git merge topic"],
+)
