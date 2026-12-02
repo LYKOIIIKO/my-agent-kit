@@ -1,8 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { normalizeLaunches, toPublicLaunch } from '../server/launches.mjs';
-import { createApp, validateStartSettings } from '../server/index.mjs';
+import { createApp, observeLaunchStartup, validateStartSettings } from '../server/index.mjs';
 
 test('normalizes one PowerShell object to a list', () => {
   assert.deepEqual(normalizeLaunches({ id: '42-1000' }), [{ id: '42-1000' }]);
@@ -123,6 +124,140 @@ test('starts a confirmed stopped row with explicit settings', async () => {
   assert.deepEqual(start.json(), { status: 'started', pid: 4321 });
   assert.deepEqual(calls, [{ cwd: 'C:\\work', args: ['--host', '127.0.0.1'], env: { PANEL_QA_MODE: 'ok' } }]);
   await app.close();
+});
+
+test('returns the bounded early-exit diagnostics and allows retrying the same row', async () => {
+  let attempts = 0;
+  const app = createApp({
+    stop: async () => ({ status: 'stopped' }),
+    start: async () => {
+      attempts += 1;
+      if (attempts === 1) throw new Error('npm run dev завершился сразу (код 7).\\nstderr:\\nProcess Panel QA fixture refused to start');
+      return { status: 'started', pid: 4321 };
+    },
+  });
+  const headers = { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' };
+  const settings = { cwd: 'C:\\work', args: [], env: {} };
+  await app.inject({ method: 'POST', url: '/api/launches/1234-1700000000000/stop', headers, payload: { mode: 'graceful' } });
+
+  const failed = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start', headers, payload: settings,
+  });
+  assert.equal(failed.statusCode, 500);
+  assert.match(failed.json().message, /Process Panel QA fixture refused to start/);
+
+  const retried = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start', headers, payload: settings,
+  });
+  assert.equal(retried.statusCode, 200);
+  assert.deepEqual(retried.json(), { status: 'started', pid: 4321 });
+  await app.close();
+});
+
+test('reports a real child that exits during startup with bounded output', async () => {
+  const child = spawn(process.execPath, ['-e', "process.stdout.write('ready\\n'); process.stderr.write('fixture failed\\n'); process.exit(7)"], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await assert.rejects(
+    observeLaunchStartup(child, { observationMs: 1_000 }),
+    (error) => {
+      assert.match(error.message, /завершился сразу.*код 7/);
+      assert.match(error.message, /ready/);
+      assert.match(error.message, /fixture failed/);
+      return true;
+    },
+  );
+});
+
+test('bounds captured startup output', async () => {
+  const child = spawn(process.execPath, ['-e', "process.stdout.write('x'.repeat(10000)); process.stderr.write('y'.repeat(10000)); process.exit(7)"], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await assert.rejects(
+    observeLaunchStartup(child, { observationMs: 1_000 }),
+    (error) => {
+      assert.ok(Buffer.byteLength(error.message, 'utf8') < 9_000);
+      return true;
+    },
+  );
+});
+
+test('keeps watching a child after the startup grace period', async () => {
+  let lateExit;
+  const child = spawn(process.execPath, ['-e', "setTimeout(() => { process.stderr.write('late fixture failure\\n'); process.exit(7) }, 40)"], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  const exited = new Promise((resolve) => { lateExit = resolve; });
+  const started = await observeLaunchStartup(child, {
+    observationMs: 5,
+    onLateExit: lateExit,
+  });
+  assert.deepEqual(started, { stdout: '', stderr: '' });
+  const result = await exited;
+  assert.equal(result.code, 7);
+  assert.match(result.stderr, /late fixture failure/);
+});
+
+test('exposes a delayed startup failure through its attempt status', async () => {
+  let onExit;
+  const app = createApp({
+    stop: async () => ({ status: 'stopped' }),
+    start: async (_settings, options) => {
+      onExit = options.onExit;
+      return { status: 'started', pid: 4321, attemptId: options.attemptId };
+    },
+  });
+  const headers = { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' };
+  await app.inject({ method: 'POST', url: '/api/launches/1234-1700000000000/stop', headers, payload: { mode: 'graceful' } });
+  const started = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start', headers,
+    payload: { cwd: 'C:\\work', args: [], env: {} },
+  });
+  const attemptId = started.json().attemptId;
+  onExit({ message: 'npm run dev завершился сразу (код 7).\\nstderr:\\nlate fixture failure' });
+  const status = await app.inject({
+    method: 'GET', url: `/api/launches/1234-1700000000000/start-status/${attemptId}`,
+    headers: { host: '127.0.0.1:4317' },
+  });
+  assert.equal(status.statusCode, 200);
+  assert.deepEqual(status.json(), { status: 'failed', message: 'npm run dev завершился сразу (код 7).\\nstderr:\\nlate fixture failure' });
+  await app.close();
+});
+
+test('does not report a user-stopped startup as a failure', async () => {
+  let onExit;
+  const app = createApp({
+    stop: async () => ({ status: 'stopped' }),
+    start: async (_settings, options) => {
+      onExit = options.onExit;
+      return { status: 'started', pid: 4321, attemptId: options.attemptId };
+    },
+  });
+  const headers = { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' };
+  await app.inject({ method: 'POST', url: '/api/launches/1234-1700000000000/stop', headers, payload: { mode: 'graceful' } });
+  const started = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start', headers,
+    payload: { cwd: 'C:\\work', args: [], env: {} },
+  });
+  const attemptId = started.json().attemptId;
+  const stopped = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/stop', headers, payload: { mode: 'graceful' },
+  });
+  assert.equal(stopped.statusCode, 200);
+  onExit({ message: 'npm run dev завершился сразу (код 7).' });
+  const status = await app.inject({
+    method: 'GET', url: `/api/launches/1234-1700000000000/start-status/${attemptId}`,
+    headers: { host: '127.0.0.1:4317' },
+  });
+  assert.deepEqual(status.json(), { status: 'stopped' });
+  await app.close();
+});
+
+test('reports a real spawn rejection', async () => {
+  const child = spawn('__process_panel_command_that_does_not_exist__', [], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+  });
+  await assert.rejects(observeLaunchStartup(child, { observationMs: 1_000 }), /не удалось создать процесс/i);
 });
 
 test('does not start a row that was not confirmed stopped', async () => {

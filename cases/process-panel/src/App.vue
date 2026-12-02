@@ -10,7 +10,7 @@ type Launch = {
 };
 
 type LaunchSettings = { cwd: string; args: string; env: string };
-type PendingStart = { pid: number };
+type PendingStart = { pid: number; launchId: string; attemptId?: string };
 
 const launches = ref<Launch[]>([]);
 const loading = ref(true);
@@ -21,6 +21,7 @@ const confirmingId = ref('');
 const stoppedRows = new Map<string, Launch>();
 const pendingStarts = new Map<string, PendingStart>();
 const physicalRowIds = new Map<string, string>();
+const projectNamesByRow = new Map<string, string>();
 const settingsByRow = reactive<Record<string, LaunchSettings>>({});
 let timer: number | undefined;
 let changeVersion = 0;
@@ -54,15 +55,41 @@ async function refresh() {
       ));
       const rowId = pending?.[0] ?? physicalRowIds.get(launch.id) ?? launch.rowId;
       physicalRowIds.set(launch.id, rowId);
+      const knownName = projectNamesByRow.get(rowId);
       if (pending) {
         matchedRows.add(rowId);
         pendingStarts.delete(rowId);
         stoppedRows.delete(rowId);
       }
-      if (!stoppedRows.has(rowId)) rows.push({ ...launch, rowId });
+      if (!stoppedRows.has(rowId)) rows.push({ ...launch, ...(knownName ? { name: knownName } : {}), rowId });
       return rows;
     }, []);
     launches.value = [...active, ...stoppedRows.values()];
+    const failedStarts = await Promise.all([...pendingStarts.entries()].map(async ([rowId, start]) => {
+      if (!start.attemptId) return null;
+      try {
+        const response = await fetch(
+          `/api/launches/${encodeURIComponent(start.launchId)}/start-status/${encodeURIComponent(start.attemptId)}`,
+          { cache: 'no-store' },
+        );
+        if (!response.ok) return null;
+        const result = await response.json() as { status?: string; message?: string };
+        return result.status === 'failed' ? { rowId, message: result.message ?? 'Не удалось запустить проект.' } : null;
+      } catch {
+        return null;
+      }
+    }));
+    for (const failed of failedStarts) {
+      if (!failed) continue;
+      pendingStarts.delete(failed.rowId);
+      const current = stoppedRows.get(failed.rowId) ?? launches.value.find((item) => item.rowId === failed.rowId);
+      if (current) {
+        const stopped = { ...current, status: 'stopped' as const, ports: [] };
+        stoppedRows.set(failed.rowId, stopped);
+        launches.value = launches.value.map((item) => item.rowId === failed.rowId ? stopped : item);
+      }
+      actionErrors.value = { ...actionErrors.value, [failed.rowId]: failed.message };
+    }
     error.value = '';
   } catch (reason) {
     error.value = reason instanceof Error ? reason.message : 'Не удалось получить список запусков.';
@@ -112,7 +139,7 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
       throw new Error(result.message ?? 'Не удалось остановить запуск.');
     }
     changeVersion += 1;
-    const stopped = { ...launch, status: 'stopped' as const };
+    const stopped = { ...launch, status: 'stopped' as const, ports: [] };
     stoppedRows.set(launch.rowId, stopped);
     launches.value = launches.value.map((item) => item.rowId === launch.rowId ? stopped : item);
     confirmingId.value = '';
@@ -136,20 +163,25 @@ async function startLaunch(launch: Launch) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ cwd: settings.cwd.trim(), args: parseArguments(settings.args), env: parseEnvironment(settings.env) }),
     });
-    const result = await response.json().catch(() => ({})) as { status?: string; pid?: number; message?: string; projectName?: string };
-    if (!response.ok || result.status !== 'started' || !Number.isInteger(result.pid)) {
+    const result = await response.json().catch(() => ({})) as { status?: string; pid?: number; attemptId?: string; message?: string; projectName?: string };
+    if (!response.ok || result.status !== 'started' || typeof result.pid !== 'number' || !Number.isInteger(result.pid)) {
       throw new Error(result.message ?? 'Не удалось запустить проект.');
     }
-    pendingStarts.set(launch.rowId, { pid: result.pid });
+    pendingStarts.set(launch.rowId, { pid: result.pid, launchId: launch.id, attemptId: result.attemptId });
     const running = {
       ...launch,
       name: result.projectName?.trim() || launch.name,
       status: 'running' as const,
+      ports: [],
     };
+    projectNamesByRow.set(launch.rowId, running.name);
     stoppedRows.set(launch.rowId, running);
     launches.value = launches.value.map((item) => item.rowId === launch.rowId ? running : item);
     changeVersion += 1;
   } catch (reason) {
+    const stopped = { ...launch, status: 'stopped' as const, ports: [] };
+    stoppedRows.set(launch.rowId, stopped);
+    launches.value = launches.value.map((item) => item.rowId === launch.rowId ? stopped : item);
     actionErrors.value = {
       ...actionErrors.value,
       [launch.rowId]: reason instanceof Error ? reason.message : 'Не удалось запустить проект.',

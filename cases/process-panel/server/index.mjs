@@ -1,4 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,9 +18,16 @@ const stopScript = fileURLToPath(new URL('./windows-stop.ps1', import.meta.url))
 const staticRoot = fileURLToPath(new URL('../dist/', import.meta.url));
 const launchIdPattern = /^\d+-\d+$/;
 const environmentKeyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
+export const STARTUP_OBSERVATION_MS = 1_000;
+export const MAX_STARTUP_OUTPUT_BYTES = 4_096;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function actionErrorMessage(error, fallback) {
+  if (!(error instanceof Error) || !error.message) return fallback;
+  return error.message.slice(0, MAX_STARTUP_OUTPUT_BYTES * 2 + 128);
 }
 
 export function validateStartSettings(value) {
@@ -44,7 +52,83 @@ export function resolveNpmCliPath() {
   return candidates.find((candidate) => isAbsolute(candidate) && existsSync(candidate)) ?? null;
 }
 
-export function startWindowsLaunch({ cwd, args, env }) {
+function unrefStream(stream) {
+  stream?.unref?.();
+}
+
+function appendOutput(current, chunk, maxBytes) {
+  const usedBytes = Buffer.byteLength(current, 'utf8');
+  if (usedBytes >= maxBytes) return current;
+  const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+  const availableBytes = maxBytes - usedBytes;
+  if (Buffer.byteLength(text, 'utf8') <= availableBytes) return current + text;
+  return current + Buffer.from(text, 'utf8').subarray(0, availableBytes).toString('utf8');
+}
+
+function startupFailure({ code, signal, stdout, stderr }) {
+  const reason = signal ? `сигнал ${signal}` : `код ${code ?? 'неизвестен'}`;
+  const details = [
+    stdout.trim() ? `\nstdout:\n${stdout.trim()}` : '',
+    stderr.trim() ? `\nstderr:\n${stderr.trim()}` : '',
+  ].join('');
+  return new Error(`npm run dev завершился сразу (${reason}).${details}`);
+}
+
+export function observeLaunchStartup(child, {
+  observationMs = STARTUP_OBSERVATION_MS,
+  maxOutputBytes = MAX_STARTUP_OUTPUT_BYTES,
+  onLateExit,
+} = {}) {
+  let stdout = '';
+  let stderr = '';
+  const capture = (stream, setter) => {
+    if (!stream) return;
+    stream.setEncoding?.('utf8');
+    stream.on('data', (chunk) => {
+      setter(chunk);
+    });
+    stream.resume?.();
+    unrefStream(stream);
+  };
+  capture(child.stdout, (chunk) => { stdout = appendOutput(stdout, chunk, maxOutputBytes); });
+  capture(child.stderr, (chunk) => { stderr = appendOutput(stderr, chunk, maxOutputBytes); });
+
+  return new Promise((resolveStartup, rejectStartup) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      child.removeListener('error', onError);
+      resolveStartup({ stdout, stderr });
+    }, observationMs);
+    timer.unref?.();
+
+    function onError(error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener('close', onClose);
+      rejectStartup(new Error(`Не удалось создать процесс npm run dev: ${error.message}`));
+    }
+
+    function onClose(code, signal) {
+      if (settled) {
+        child.removeListener('close', onClose);
+        onLateExit?.({ code, signal, stdout, stderr });
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      child.removeListener('error', onError);
+      rejectStartup(startupFailure({ code, signal, stdout, stderr }));
+    }
+
+    child.once('error', onError);
+    child.once('close', onClose);
+  });
+}
+
+export function startWindowsLaunch({ cwd, args, env }, { attemptId, onExit } = {}) {
   if (process.platform !== 'win32') {
     return Promise.reject(new Error('Запуск проектов Windows доступен только в Windows.'));
   }
@@ -57,10 +141,13 @@ export function startWindowsLaunch({ cwd, args, env }) {
       env: { ...process.env, ...env },
       detached: true,
       windowsHide: true,
-      stdio: 'ignore',
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
-    child.once('error', rejectStart);
-    child.once('spawn', () => {
+    observeLaunchStartup(child, {
+      onLateExit: ({ code, signal, stdout, stderr }) => {
+        onExit?.({ message: startupFailure({ code, signal, stdout, stderr }).message });
+      },
+    }).then(() => {
       child.unref();
       let projectName;
       try {
@@ -69,8 +156,8 @@ export function startWindowsLaunch({ cwd, args, env }) {
       } catch {
         // The process can still start when package metadata is unavailable.
       }
-      resolveStart({ status: 'started', pid: child.pid, projectName });
-    });
+      resolveStart({ status: 'started', pid: child.pid, projectName, ...(attemptId ? { attemptId } : {}) });
+    }, rejectStart);
   });
 }
 
@@ -82,6 +169,7 @@ export function createApp({
   const app = Fastify({ logger: false });
   let discoveryInFlight;
   const confirmedStopped = new Set();
+  const startupAttempts = new Map();
   app.register(fastifyStatic, { root: staticRoot, prefix: '/' });
   app.addHook('onRequest', async (request, reply) => {
     if (request.url.startsWith('/api/') && request.headers.host !== `${HOST}:${PORT}`) {
@@ -129,6 +217,9 @@ export function createApp({
       }
       if (result?.status !== 'stopped') throw new Error('Остановка не подтверждена.');
       confirmedStopped.add(request.params.id);
+      for (const attempt of startupAttempts.values()) {
+        if (attempt.rowId === request.params.id && attempt.status === 'running') attempt.status = 'stopped';
+      }
       return { status: 'stopped' };
     } catch (error) {
       app.log.error(error);
@@ -150,22 +241,53 @@ export function createApp({
       || !confirmedStopped.has(request.params.id)) {
       return reply.code(400).send({ message: 'Запуск требует подтверждённую остановленную строку и корректные настройки.' });
     }
+    const attemptId = randomUUID();
+    const attempt = { rowId: request.params.id, status: 'running', message: '' };
+    startupAttempts.set(attemptId, attempt);
     try {
-      const result = await start({ cwd: body.cwd.trim(), args: body.args, env: body.env });
+      const result = await start(
+        { cwd: body.cwd.trim(), args: body.args, env: body.env },
+        {
+          attemptId,
+          onExit: ({ message }) => {
+            if (attempt.status === 'running') {
+              attempt.status = 'failed';
+              attempt.message = actionErrorMessage(new Error(message), 'Не удалось запустить проект.');
+            }
+          },
+        },
+      );
       if (!result || result.status !== 'started' || !Number.isInteger(result.pid)) {
         throw new Error('Запуск не подтверждён.');
       }
+      if (!result.attemptId) startupAttempts.delete(attemptId);
       confirmedStopped.delete(request.params.id);
       return {
         status: 'started',
         pid: result.pid,
+        ...(typeof result.attemptId === 'string' ? { attemptId: result.attemptId } : {}),
         ...(typeof result.projectName === 'string' && result.projectName.trim()
           ? { projectName: result.projectName.trim() } : {}),
       };
     } catch (error) {
+      startupAttempts.delete(attemptId);
       app.log.error(error);
-      return reply.code(500).send({ message: 'Не удалось запустить проект.' });
+      return reply.code(500).send({ message: actionErrorMessage(error, 'Не удалось запустить проект.') });
     }
+  });
+  app.get('/api/launches/:id/start-status/:attemptId', async (request, reply) => {
+    if (!launchIdPattern.test(request.params.id)) {
+      return reply.code(400).send({ message: 'Некорректный запуск.' });
+    }
+    const attempt = startupAttempts.get(request.params.attemptId);
+    if (!attempt || attempt.rowId !== request.params.id) {
+      return reply.code(404).send({ message: 'Попытка запуска не найдена.' });
+    }
+    if (attempt.status === 'failed') {
+      startupAttempts.delete(request.params.attemptId);
+      return { status: 'failed', message: attempt.message };
+    }
+    return { status: attempt.status };
   });
   app.setNotFoundHandler((_request, reply) => reply.sendFile('index.html'));
   return app;
