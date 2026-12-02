@@ -1,8 +1,9 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)][string]$LaunchId,
     [ValidateSet('graceful', 'force')][string]$Mode = 'graceful'
 )
 
+[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 $ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 $npmRunDev = '^\s*(?:"[^"]+"|\S+)\s+(?:"[^"]*[\\/]npm-cli\.js"|\S*[\\/]npm-cli\.js)\s+run\s+dev(?:\s|$)'
