@@ -49,9 +49,17 @@ function Get-PinnedProcess($snapshot) {
         if ($safeHandle.IsClosed -or $safeHandle.IsInvalid) { $pinned.Dispose(); return $null }
         $actualStart = ([DateTimeOffset]$pinned.StartTime).ToUnixTimeMilliseconds()
         $snapshotStart = ([DateTimeOffset]$snapshot.CreationDate).ToUnixTimeMilliseconds()
-        if ([Math]::Abs($actualStart - $snapshotStart) -gt 1000) { $pinned.Dispose(); return $null }
+        if ($actualStart -ne $snapshotStart) { $pinned.Dispose(); return $null }
         return $pinned
     } catch { return $null }
+}
+function Wait-ForExitBounded($processesToWait, $timeoutMilliseconds) {
+    $deadline = [DateTime]::UtcNow.AddMilliseconds($timeoutMilliseconds)
+    foreach ($processToWait in $processesToWait) {
+        $remaining = [int][Math]::Max(0, [Math]::Ceiling(($deadline - [DateTime]::UtcNow).TotalMilliseconds))
+        if ($remaining -le 0) { break }
+        [void]$processToWait.WaitForExit($remaining)
+    }
 }
 $pinnedTargets = @()
 foreach ($target in $targets) {
@@ -73,7 +81,7 @@ if ($Mode -eq 'graceful') {
         [PSCustomObject]@{ status = 'force_required'; message = 'Мягкая остановка доступна только для подтверждённого окна проекта.' } | ConvertTo-Json -Compress
         exit 0
     }
-    foreach ($pinned in $pinnedTargets) { $pinned.WaitForExit(5000) }
+    Wait-ForExitBounded $pinnedTargets 5000
 } else {
     foreach ($pinned in $pinnedTargets) {
         try { if (-not $pinned.HasExited) { $pinned.Kill() } } catch {
@@ -82,7 +90,7 @@ if ($Mode -eq 'graceful') {
             exit 0
         }
     }
-    foreach ($pinned in $pinnedTargets) { try { $pinned.WaitForExit(5000) } catch { } }
+    try { Wait-ForExitBounded $pinnedTargets 5000 } catch { }
 }
 $stillRunning = @($pinnedTargets | Where-Object { -not $_.HasExited })
 foreach ($pinned in $pinnedTargets) { $pinned.Dispose() }

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { normalizeLaunches, toPublicLaunch } from '../server/launches.mjs';
 import { createApp } from '../server/index.mjs';
 
@@ -95,4 +96,12 @@ test('shares one discovery while concurrent list requests are in flight', async 
   assert.equal((await first).statusCode, 200);
   assert.equal((await second).statusCode, 200);
   await app.close();
+});
+
+test('keeps the Windows stop helper JSON-safe and identity-strict', async () => {
+  const script = await readFile(new URL('../server/windows-stop.ps1', import.meta.url), 'utf8');
+  assert.match(script, /\[void\]\$processToWait\.WaitForExit\(\$remaining\)/);
+  assert.doesNotMatch(script, /\$pinned\.WaitForExit\(5000\)/);
+  assert.match(script, /if \(\$actualStart -ne \$snapshotStart\)/);
+  assert.doesNotMatch(script, /Abs\(\$actualStart - \$snapshotStart\).*1000/);
 });
