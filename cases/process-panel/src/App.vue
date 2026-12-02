@@ -22,6 +22,7 @@ const confirmingId = ref('');
 const stoppedRows = new Map<string, Launch>();
 const pendingStarts = new Map<string, PendingStart>();
 const startupAttemptsByRow = new Map<string, StartupAttempt>();
+const rowSnapshots = new Map<string, Launch>();
 const physicalRowIds = new Map<string, string>();
 const projectNamesByRow = new Map<string, string>();
 const settingsByRow = reactive<Record<string, LaunchSettings>>({});
@@ -58,15 +59,22 @@ async function refresh() {
       const rowId = pending?.[0] ?? physicalRowIds.get(launch.id) ?? launch.rowId;
       physicalRowIds.set(launch.id, rowId);
       const knownName = projectNamesByRow.get(rowId);
+      const current = { ...launch, ...(knownName ? { name: knownName } : {}), rowId };
+      rowSnapshots.set(rowId, current);
       if (pending) {
         matchedRows.add(rowId);
         pendingStarts.delete(rowId);
         stoppedRows.delete(rowId);
       }
-      if (!stoppedRows.has(rowId)) rows.push({ ...launch, ...(knownName ? { name: knownName } : {}), rowId });
+      if (!stoppedRows.has(rowId)) rows.push(current);
       return rows;
     }, []);
-    launches.value = [...active, ...stoppedRows.values()];
+    const visible = [...active, ...stoppedRows.values()];
+    for (const rowId of startupAttemptsByRow.keys()) {
+      const snapshot = rowSnapshots.get(rowId);
+      if (snapshot && !visible.some((item) => item.rowId === rowId)) visible.push(snapshot);
+    }
+    launches.value = visible;
     const failedStarts = await Promise.all([...startupAttemptsByRow.entries()].map(async ([rowId, attempt]) => {
       try {
         const response = await fetch(
@@ -84,11 +92,15 @@ async function refresh() {
       if (!failed) continue;
       startupAttemptsByRow.delete(failed.rowId);
       pendingStarts.delete(failed.rowId);
-      const current = stoppedRows.get(failed.rowId) ?? launches.value.find((item) => item.rowId === failed.rowId);
+      const current = stoppedRows.get(failed.rowId)
+        ?? launches.value.find((item) => item.rowId === failed.rowId)
+        ?? rowSnapshots.get(failed.rowId);
       if (current) {
         const stopped = { ...current, status: 'stopped' as const, ports: [] };
         stoppedRows.set(failed.rowId, stopped);
-        launches.value = launches.value.map((item) => item.rowId === failed.rowId ? stopped : item);
+        launches.value = launches.value.some((item) => item.rowId === failed.rowId)
+          ? launches.value.map((item) => item.rowId === failed.rowId ? stopped : item)
+          : [...launches.value, stopped];
       }
       actionErrors.value = { ...actionErrors.value, [failed.rowId]: failed.message };
     }
@@ -144,6 +156,7 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
     const stopped = { ...launch, status: 'stopped' as const, ports: [] };
     stoppedRows.set(launch.rowId, stopped);
     startupAttemptsByRow.delete(launch.rowId);
+    rowSnapshots.set(launch.rowId, stopped);
     launches.value = launches.value.map((item) => item.rowId === launch.rowId ? stopped : item);
     confirmingId.value = '';
   } catch (reason) {
@@ -180,6 +193,7 @@ async function startLaunch(launch: Launch) {
     };
     projectNamesByRow.set(launch.rowId, running.name);
     stoppedRows.set(launch.rowId, running);
+    rowSnapshots.set(launch.rowId, running);
     launches.value = launches.value.map((item) => item.rowId === launch.rowId ? running : item);
     changeVersion += 1;
   } catch (reason) {
