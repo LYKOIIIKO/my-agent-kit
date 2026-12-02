@@ -24,6 +24,7 @@ const physicalRowIds = new Map<string, string>();
 const settingsByRow = reactive<Record<string, LaunchSettings>>({});
 let timer: number | undefined;
 let changeVersion = 0;
+let mounted = false;
 
 function settingsFor(rowId: string) {
   settingsByRow[rowId] ??= { cwd: '', args: '', env: '' };
@@ -87,9 +88,10 @@ function parseEnvironment(value: string) {
 }
 
 function scheduleRefresh() {
+  if (!mounted) return;
   timer = window.setTimeout(async () => {
     await refresh();
-    scheduleRefresh();
+    if (mounted) scheduleRefresh();
   }, 2000);
 }
 
@@ -162,11 +164,15 @@ function confirmForceStop(launch: Launch) { void requestStop(launch, 'force'); }
 function cancelForceStop() { confirmingId.value = ''; }
 
 onMounted(() => {
-  void refresh().finally(scheduleRefresh);
+  mounted = true;
+  void refresh().finally(() => {
+    if (mounted) scheduleRefresh();
+  });
 });
 
 onUnmounted(() => {
-  if (timer !== undefined) window.clearInterval(timer);
+  mounted = false;
+  if (timer !== undefined) window.clearTimeout(timer);
 });
 </script>
 

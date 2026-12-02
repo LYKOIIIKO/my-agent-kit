@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import { normalizeLaunches, toPublicLaunch } from '../server/launches.mjs';
 import { createApp, validateStartSettings } from '../server/index.mjs';
 
@@ -135,4 +136,15 @@ test('does not start a row that was not confirmed stopped', async () => {
   assert.equal(response.statusCode, 400);
   assert.equal(called, false);
   await app.close();
+});
+
+test('keeps the Windows stop helper JSON-safe and identity-strict', async () => {
+  const scriptBytes = await readFile(new URL('../server/windows-stop.ps1', import.meta.url));
+  const script = scriptBytes.toString('utf8');
+  assert.deepEqual([...scriptBytes.subarray(0, 3)], [0xef, 0xbb, 0xbf]);
+  assert.match(script, /\[Console\]::OutputEncoding = \[System\.Text\.UTF8Encoding\]::new\(\$false\)/);
+  assert.match(script, /\[void\]\$processToWait\.WaitForExit\(\$remaining\)/);
+  assert.doesNotMatch(script, /\$pinned\.WaitForExit\(5000\)/);
+  assert.match(script, /if \(\$actualStart -ne \$snapshotStart\)/);
+  assert.doesNotMatch(script, /Abs\(\$actualStart - \$snapshotStart\).*1000/);
 });
