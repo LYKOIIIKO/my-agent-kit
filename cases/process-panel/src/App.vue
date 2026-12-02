@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, reactive, ref } from 'vue';
+import { parseArguments, parseEnvironment } from '../server/start-settings.mjs';
 
 type Launch = {
   id: string;
@@ -111,22 +112,6 @@ async function refresh() {
   } finally {
     loading.value = false;
   }
-}
-
-function parseArguments(value: string) {
-  return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
-}
-
-function parseEnvironment(value: string) {
-  const env: Record<string, string> = {};
-  for (const line of value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
-    const separator = line.indexOf('=');
-    if (separator <= 0) throw new Error('Переменные окружения укажите в формате KEY=VALUE.');
-    const key = line.slice(0, separator).trim();
-    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`Некорректное имя переменной: ${key}`);
-    env[key] = line.slice(separator + 1);
-  }
-  return env;
 }
 
 function scheduleRefresh() {

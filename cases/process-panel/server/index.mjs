@@ -20,6 +20,7 @@ const launchIdPattern = /^\d+-\d+$/;
 const environmentKeyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const STARTUP_OBSERVATION_MS = 1_000;
 export const MAX_STARTUP_OUTPUT_BYTES = 4_096;
+export const STARTUP_ATTEMPT_TTL_MS = 5 * 60 * 1_000;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -50,6 +51,19 @@ export function resolveNpmCliPath() {
     join(dirname(process.execPath), 'node_modules', 'npm', 'bin', 'npm-cli.js'),
   ].filter(Boolean).map((candidate) => resolve(candidate));
   return candidates.find((candidate) => isAbsolute(candidate) && existsSync(candidate)) ?? null;
+}
+
+export function mergeEnvironment(inherited, supplied) {
+  const merged = {};
+  const keysByName = new Map();
+  for (const [key, value] of [...Object.entries(inherited), ...Object.entries(supplied)]) {
+    const normalizedKey = key.toLowerCase();
+    const previousKey = keysByName.get(normalizedKey);
+    if (previousKey) delete merged[previousKey];
+    merged[key] = value;
+    keysByName.set(normalizedKey, key);
+  }
+  return merged;
 }
 
 function unrefStream(stream) {
@@ -138,7 +152,7 @@ export function startWindowsLaunch({ cwd, args, env }, { attemptId, onExit } = {
   return new Promise((resolveStart, rejectStart) => {
     const child = spawn(process.execPath, [npmCliPath, 'run', 'dev', '--', ...args], {
       cwd,
-      env: { ...process.env, ...env },
+      env: mergeEnvironment(process.env, env),
       detached: true,
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -171,6 +185,20 @@ export function createApp({
   const confirmedStopped = new Set();
   const startingRows = new Set();
   const startupAttempts = new Map();
+  function retainAttemptForRetry(attemptId, attempt) {
+    attempt.finishedAt = Date.now();
+    const expiry = setTimeout(() => {
+      if (startupAttempts.get(attemptId) === attempt) startupAttempts.delete(attemptId);
+    }, STARTUP_ATTEMPT_TTL_MS);
+    expiry.unref?.();
+  }
+  function cleanupStartupAttempts(now = Date.now()) {
+    for (const [attemptId, attempt] of startupAttempts) {
+      if (attempt.finishedAt && now - attempt.finishedAt >= STARTUP_ATTEMPT_TTL_MS) {
+        startupAttempts.delete(attemptId);
+      }
+    }
+  }
   app.register(fastifyStatic, { root: staticRoot, prefix: '/' });
   app.addHook('onRequest', async (request, reply) => {
     if (request.url.startsWith('/api/') && request.headers.host !== `${HOST}:${PORT}`) {
@@ -219,9 +247,10 @@ export function createApp({
       if (result?.status !== 'stopped') throw new Error('Остановка не подтверждена.');
       confirmedStopped.add(request.params.id);
       const requestPid = Number(String(request.params.id).split('-', 1)[0]);
-      for (const attempt of startupAttempts.values()) {
+      for (const [attemptId, attempt] of startupAttempts) {
         if ((attempt.rowId === request.params.id || attempt.pid === requestPid) && attempt.status === 'running') {
           attempt.status = 'stopped';
+          retainAttemptForRetry(attemptId, attempt);
         }
       }
       return { status: 'stopped' };
@@ -248,7 +277,7 @@ export function createApp({
     }
     startingRows.add(request.params.id);
     const attemptId = randomUUID();
-    const attempt = { rowId: request.params.id, pid: 0, status: 'running', message: '' };
+    const attempt = { rowId: request.params.id, pid: 0, status: 'running', message: '', finishedAt: 0 };
     startupAttempts.set(attemptId, attempt);
     try {
       const result = await start(
@@ -260,6 +289,7 @@ export function createApp({
               attempt.status = 'failed';
               confirmedStopped.add(attempt.rowId);
               attempt.message = actionErrorMessage(new Error(message), 'Не удалось запустить проект.');
+              retainAttemptForRetry(attemptId, attempt);
             }
           },
         },
@@ -287,6 +317,7 @@ export function createApp({
     }
   });
   app.get('/api/launches/:id/start-status/:attemptId', async (request, reply) => {
+    cleanupStartupAttempts();
     if (!launchIdPattern.test(request.params.id)) {
       return reply.code(400).send({ message: 'Некорректный запуск.' });
     }
@@ -295,7 +326,6 @@ export function createApp({
       return reply.code(404).send({ message: 'Попытка запуска не найдена.' });
     }
     if (attempt.status === 'failed') {
-      startupAttempts.delete(request.params.attemptId);
       return { status: 'failed', message: attempt.message };
     }
     return { status: attempt.status };

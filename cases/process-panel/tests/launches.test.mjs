@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { normalizeLaunches, toPublicLaunch } from '../server/launches.mjs';
-import { createApp, observeLaunchStartup, validateStartSettings } from '../server/index.mjs';
+import { createApp, mergeEnvironment, observeLaunchStartup, validateStartSettings } from '../server/index.mjs';
+import { parseArguments, parseEnvironment } from '../server/start-settings.mjs';
 
 test('normalizes one PowerShell object to a list', () => {
   assert.deepEqual(normalizeLaunches({ id: '42-1000' }), [{ id: '42-1000' }]);
@@ -103,6 +104,19 @@ test('validates launch settings without accepting shell-shaped values', () => {
   assert.equal(validateStartSettings({ cwd: 'C:\\work', args: ['--host', '127.0.0.1'], env: { PANEL_QA_MODE: 'ok' } }), true);
   assert.equal(validateStartSettings({ cwd: 'C:\\work', args: 'npm --host', env: {} }), false);
   assert.equal(validateStartSettings({ cwd: 'C:\\work', args: [], env: { 'BAD=KEY': 'value' } }), false);
+});
+
+test('preserves argument and environment value whitespace while skipping blank lines', () => {
+  assert.deepEqual(parseArguments('  argument with spaces  \n\nnext'), ['  argument with spaces  ', 'next']);
+  assert.deepEqual(parseEnvironment('Panel_Qa_Setting=  panel value with spaces  \n\n'), {
+    Panel_Qa_Setting: '  panel value with spaces  ',
+  });
+});
+
+test('lets supplied environment values replace inherited names case-insensitively', () => {
+  assert.deepEqual(mergeEnvironment({ PANEL_QA_CASE: 'inherited', KEEP: 'yes' }, { Panel_Qa_Case: 'supplied' }), {
+    Panel_Qa_Case: 'supplied', KEEP: 'yes',
+  });
 });
 
 test('starts a confirmed stopped row with explicit settings', async () => {
@@ -221,6 +235,11 @@ test('exposes a delayed startup failure through its attempt status', async () =>
   });
   assert.equal(status.statusCode, 200);
   assert.deepEqual(status.json(), { status: 'failed', message: 'npm run dev завершился сразу (код 7).\\nstderr:\\nlate fixture failure' });
+  const repeatedStatus = await app.inject({
+    method: 'GET', url: `/api/launches/1234-1700000000000/start-status/${attemptId}`,
+    headers: { host: '127.0.0.1:4317' },
+  });
+  assert.deepEqual(repeatedStatus.json(), { status: 'failed', message: 'npm run dev завершился сразу (код 7).\\nstderr:\\nlate fixture failure' });
   const retry = await app.inject({
     method: 'POST', url: '/api/launches/1234-1700000000000/start', headers,
     payload: { cwd: 'C:\\work', args: [], env: {} },

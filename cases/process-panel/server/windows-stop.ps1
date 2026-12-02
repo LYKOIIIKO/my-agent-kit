@@ -5,8 +5,6 @@
 
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
-$ownerSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$npmRunDev = '^\s*(?:"[^"]+"|\S+)\s+(?:"[^"]*[\\/]npm-cli\.js"|\S*[\\/]npm-cli\.js)\s+run\s+dev(?:\s|$)'
 $parts = $LaunchId -split '-', 2
 $expectedPid = 0
 $expectedStart = 0L
@@ -15,25 +13,7 @@ if ($parts.Count -ne 2 -or -not [int]::TryParse($parts[0], [ref]$expectedPid) -o
     [PSCustomObject]@{ status = 'error'; active = $true; message = 'Некорректный идентификатор запуска.' } | ConvertTo-Json -Compress
     exit 0
 }
-$processes = @(Get-CimInstance Win32_Process -Property Name,CommandLine,CreationDate,ProcessId,ParentProcessId)
-$childrenByParent = @{}
-foreach ($process in $processes) {
-    $parentId = [int]$process.ParentProcessId
-    if (-not $childrenByParent.ContainsKey($parentId)) { $childrenByParent[$parentId] = [System.Collections.Generic.List[object]]::new() }
-    $childrenByParent[$parentId].Add($process)
-}
-function Test-SameOwner($process) {
-    try { $owner = Invoke-CimMethod -InputObject $process -MethodName GetOwnerSid; return $owner.ReturnValue -eq 0 -and $owner.Sid -eq $ownerSid } catch { return $false }
-}
-function Get-LaunchChildren($root) {
-    foreach ($child in $childrenByParent[[int]$root.ProcessId]) {
-        if ($null -eq $child.CreationDate -or $child.CreationDate -lt $root.CreationDate) { continue }
-        if ($child.Name -eq 'node.exe' -and $child.CommandLine -match $npmRunDev) { continue }
-        if (-not (Test-SameOwner $child)) { continue }
-        $child
-        Get-LaunchChildren $child
-    }
-}
+. (Join-Path -Path $PSScriptRoot -ChildPath 'windows-process-identity.ps1')
 $root = $processes | Where-Object {
     $_.ProcessId -eq $expectedPid -and $_.Name -eq 'node.exe' -and $_.CommandLine -match $npmRunDev -and $_.CreationDate -ne $null -and
     ([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() -eq $expectedStart -and (Test-SameOwner $_)
