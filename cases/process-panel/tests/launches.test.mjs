@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { normalizeLaunches, toPublicLaunch } from '../server/launches.mjs';
-import { createApp } from '../server/index.mjs';
+import { createApp, validateStartSettings } from '../server/index.mjs';
 
 test('normalizes one PowerShell object to a list', () => {
   assert.deepEqual(normalizeLaunches({ id: '42-1000' }), [{ id: '42-1000' }]);
@@ -95,6 +95,46 @@ test('shares one discovery while concurrent list requests are in flight', async 
   release();
   assert.equal((await first).statusCode, 200);
   assert.equal((await second).statusCode, 200);
+  await app.close();
+});
+
+test('validates launch settings without accepting shell-shaped values', () => {
+  assert.equal(validateStartSettings({ cwd: 'C:\\work', args: ['--host', '127.0.0.1'], env: { PANEL_QA_MODE: 'ok' } }), true);
+  assert.equal(validateStartSettings({ cwd: 'C:\\work', args: 'npm --host', env: {} }), false);
+  assert.equal(validateStartSettings({ cwd: 'C:\\work', args: [], env: { 'BAD=KEY': 'value' } }), false);
+});
+
+test('starts a confirmed stopped row with explicit settings', async () => {
+  const calls = [];
+  const app = createApp({
+    stop: async () => ({ status: 'stopped' }),
+    start: async (settings) => { calls.push(settings); return { status: 'started', pid: 4321 }; },
+  });
+  const headers = { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' };
+  const stop = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/stop', headers, payload: { mode: 'graceful' },
+  });
+  assert.equal(stop.statusCode, 200);
+  const start = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start', headers,
+    payload: { cwd: 'C:\\work', args: ['--host', '127.0.0.1'], env: { PANEL_QA_MODE: 'ok' } },
+  });
+  assert.equal(start.statusCode, 200);
+  assert.deepEqual(start.json(), { status: 'started', pid: 4321 });
+  assert.deepEqual(calls, [{ cwd: 'C:\\work', args: ['--host', '127.0.0.1'], env: { PANEL_QA_MODE: 'ok' } }]);
+  await app.close();
+});
+
+test('does not start a row that was not confirmed stopped', async () => {
+  let called = false;
+  const app = createApp({ start: async () => { called = true; return { status: 'started', pid: 4321 }; } });
+  const response = await app.inject({
+    method: 'POST', url: '/api/launches/1234-1700000000000/start',
+    headers: { host: '127.0.0.1:4317', origin: 'http://127.0.0.1:4317', 'content-type': 'application/json' },
+    payload: { cwd: 'C:\\work', args: [], env: {} },
+  });
+  assert.equal(response.statusCode, 400);
+  assert.equal(called, false);
   await app.close();
 });
 

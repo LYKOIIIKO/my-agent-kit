@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue';
+import { onMounted, onUnmounted, reactive, ref } from 'vue';
 
 type Launch = {
   id: string;
+  rowId: string;
   name: string;
   status: 'running' | 'stopped';
   ports: number[];
 };
+
+type LaunchSettings = { cwd: string; args: string; env: string };
+type PendingStart = { pid: number };
 
 const launches = ref<Launch[]>([]);
 const loading = ref(true);
@@ -15,17 +19,49 @@ const actionErrors = ref<Record<string, string>>({});
 const busyId = ref('');
 const confirmingId = ref('');
 const stoppedRows = new Map<string, Launch>();
+const pendingStarts = new Map<string, PendingStart>();
+const physicalRowIds = new Map<string, string>();
+const settingsByRow = reactive<Record<string, LaunchSettings>>({});
 let timer: number | undefined;
 let changeVersion = 0;
+let mounted = false;
+
+function settingsFor(rowId: string) {
+  settingsByRow[rowId] ??= { cwd: '', args: '', env: '' };
+  return settingsByRow[rowId];
+}
+
+function discoveredLaunch(launch: Omit<Launch, 'rowId'>): Launch {
+  return { ...launch, rowId: launch.id };
+}
+
+function processId(launchId: string) {
+  const pid = Number(launchId.split('-', 1)[0]);
+  return Number.isInteger(pid) ? pid : 0;
+}
 
 async function refresh() {
   const requestVersion = changeVersion;
   try {
     const response = await fetch('/api/launches', { cache: 'no-store' });
     if (!response.ok) throw new Error('Не удалось получить список запусков.');
-    const discovered = await response.json() as Launch[];
+    const discovered = (await response.json() as Omit<Launch, 'rowId'>[]).map(discoveredLaunch);
     if (requestVersion !== changeVersion) return;
-    const active = discovered.filter((launch) => !stoppedRows.has(launch.id));
+    const matchedRows = new Set<string>();
+    const active = discovered.reduce<Launch[]>((rows, launch) => {
+      const pending = [...pendingStarts.entries()].find(([rowId, start]) => (
+        !matchedRows.has(rowId) && start.pid === processId(launch.id)
+      ));
+      const rowId = pending?.[0] ?? physicalRowIds.get(launch.id) ?? launch.rowId;
+      physicalRowIds.set(launch.id, rowId);
+      if (pending) {
+        matchedRows.add(rowId);
+        pendingStarts.delete(rowId);
+        stoppedRows.delete(rowId);
+      }
+      if (!stoppedRows.has(rowId)) rows.push({ ...launch, rowId });
+      return rows;
+    }, []);
     launches.value = [...active, ...stoppedRows.values()];
     error.value = '';
   } catch (reason) {
@@ -35,16 +71,33 @@ async function refresh() {
   }
 }
 
+function parseArguments(value: string) {
+  return value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean);
+}
+
+function parseEnvironment(value: string) {
+  const env: Record<string, string> = {};
+  for (const line of value.split(/\r?\n/).map((item) => item.trim()).filter(Boolean)) {
+    const separator = line.indexOf('=');
+    if (separator <= 0) throw new Error('Переменные окружения укажите в формате KEY=VALUE.');
+    const key = line.slice(0, separator).trim();
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) throw new Error(`Некорректное имя переменной: ${key}`);
+    env[key] = line.slice(separator + 1);
+  }
+  return env;
+}
+
 function scheduleRefresh() {
+  if (!mounted) return;
   timer = window.setTimeout(async () => {
     await refresh();
-    scheduleRefresh();
+    if (mounted) scheduleRefresh();
   }, 2000);
 }
 
 async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
-  busyId.value = launch.id;
-  delete actionErrors.value[launch.id];
+  busyId.value = launch.rowId;
+  delete actionErrors.value[launch.rowId];
   try {
     const response = await fetch(`/api/launches/${encodeURIComponent(launch.id)}/stop`, {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -52,7 +105,7 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
     });
     const result = await response.json().catch(() => ({})) as { status?: string; message?: string };
     if (response.status === 409 && result.status === 'force_required') {
-      confirmingId.value = launch.id;
+      confirmingId.value = launch.rowId;
       return;
     }
     if (!response.ok || result.status !== 'stopped') {
@@ -60,13 +113,46 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
     }
     changeVersion += 1;
     const stopped = { ...launch, status: 'stopped' as const };
-    stoppedRows.set(launch.id, stopped);
-    launches.value = launches.value.map((item) => item.id === launch.id ? stopped : item);
+    stoppedRows.set(launch.rowId, stopped);
+    launches.value = launches.value.map((item) => item.rowId === launch.rowId ? stopped : item);
     confirmingId.value = '';
   } catch (reason) {
     actionErrors.value = {
       ...actionErrors.value,
-      [launch.id]: reason instanceof Error ? reason.message : 'Не удалось остановить запуск.',
+      [launch.rowId]: reason instanceof Error ? reason.message : 'Не удалось остановить запуск.',
+    };
+  } finally {
+    busyId.value = '';
+  }
+}
+
+async function startLaunch(launch: Launch) {
+  const settings = settingsFor(launch.rowId);
+  busyId.value = launch.rowId;
+  delete actionErrors.value[launch.rowId];
+  try {
+    if (!settings.cwd.trim()) throw new Error('Укажите рабочую папку проекта.');
+    const response = await fetch(`/api/launches/${encodeURIComponent(launch.id)}/start`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cwd: settings.cwd.trim(), args: parseArguments(settings.args), env: parseEnvironment(settings.env) }),
+    });
+    const result = await response.json().catch(() => ({})) as { status?: string; pid?: number; message?: string; projectName?: string };
+    if (!response.ok || result.status !== 'started' || !Number.isInteger(result.pid)) {
+      throw new Error(result.message ?? 'Не удалось запустить проект.');
+    }
+    pendingStarts.set(launch.rowId, { pid: result.pid });
+    const running = {
+      ...launch,
+      name: result.projectName?.trim() || launch.name,
+      status: 'running' as const,
+    };
+    stoppedRows.set(launch.rowId, running);
+    launches.value = launches.value.map((item) => item.rowId === launch.rowId ? running : item);
+    changeVersion += 1;
+  } catch (reason) {
+    actionErrors.value = {
+      ...actionErrors.value,
+      [launch.rowId]: reason instanceof Error ? reason.message : 'Не удалось запустить проект.',
     };
   } finally {
     busyId.value = '';
@@ -78,11 +164,15 @@ function confirmForceStop(launch: Launch) { void requestStop(launch, 'force'); }
 function cancelForceStop() { confirmingId.value = ''; }
 
 onMounted(() => {
-  void refresh().finally(scheduleRefresh);
+  mounted = true;
+  void refresh().finally(() => {
+    if (mounted) scheduleRefresh();
+  });
 });
 
 onUnmounted(() => {
-  if (timer !== undefined) window.clearInterval(timer);
+  mounted = false;
+  if (timer !== undefined) window.clearTimeout(timer);
 });
 </script>
 
@@ -111,7 +201,7 @@ onUnmounted(() => {
           </tr>
         </thead>
         <tbody>
-          <tr v-for="launch in launches" :key="launch.id">
+          <tr v-for="launch in launches" :key="launch.rowId">
             <td class="name">{{ launch.name }}</td>
             <td>
               <span class="status" :class="`status--${launch.status}`">
@@ -120,12 +210,25 @@ onUnmounted(() => {
             </td>
             <td>{{ launch.ports.length > 0 ? launch.ports.join(', ') : '—' }}</td>
             <td>
-              <button v-if="launch.status === 'running'" class="button button--stop" :disabled="busyId === launch.id" type="button" @click="stopLaunch(launch)">
-                {{ busyId === launch.id ? 'Останавливаем…' : 'Остановить' }}
+              <button v-if="launch.status === 'running'" class="button button--stop" :disabled="busyId === launch.rowId || pendingStarts.has(launch.rowId)" type="button" @click="stopLaunch(launch)">
+                {{ busyId === launch.rowId ? 'Останавливаем…' : 'Остановить' }}
               </button>
-              <span v-else class="muted">—</span>
-              <p v-if="actionErrors[launch.id]" class="row-error">{{ actionErrors[launch.id] }}</p>
-              <div v-if="confirmingId === launch.id" class="confirm" role="dialog" aria-label="Подтвердите принудительную остановку">
+              <form v-else class="start-settings" @submit.prevent="startLaunch(launch)">
+                <label>Рабочая папка
+                  <input v-model="settingsFor(launch.rowId).cwd" type="text" autocomplete="off" placeholder="C:\\projects\\my-app">
+                </label>
+                <label>Аргументы (по одному в строке)
+                  <textarea v-model="settingsFor(launch.rowId).args" rows="2" placeholder="--host\n127.0.0.1"></textarea>
+                </label>
+                <label>Переменные окружения (KEY=VALUE)
+                  <textarea v-model="settingsFor(launch.rowId).env" rows="2" placeholder="PANEL_QA_MODE=ok"></textarea>
+                </label>
+                <button class="button button--start" :disabled="busyId === launch.rowId" type="submit">
+                  {{ busyId === launch.rowId ? 'Запускаем…' : 'Запустить' }}
+                </button>
+              </form>
+              <p v-if="actionErrors[launch.rowId]" class="row-error">{{ actionErrors[launch.rowId] }}</p>
+              <div v-if="confirmingId === launch.rowId" class="confirm" role="dialog" aria-label="Подтвердите принудительную остановку">
                 <p>Мягкая остановка не сработала. Завершить процессы принудительно?</p>
                 <button class="button button--force" type="button" @click="confirmForceStop(launch)">Завершить</button>
                 <button class="button button--cancel" type="button" @click="cancelForceStop">Отмена</button>
