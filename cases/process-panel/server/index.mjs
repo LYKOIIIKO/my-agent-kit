@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve, win32 } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import Fastify from 'fastify';
@@ -15,6 +15,7 @@ export const ADDRESS = `http://${HOST}:${PORT}`;
 const run = promisify(execFile);
 const script = fileURLToPath(new URL('./windows-processes.ps1', import.meta.url));
 const stopScript = fileURLToPath(new URL('./windows-stop.ps1', import.meta.url));
+const folderPickerScript = fileURLToPath(new URL('./windows-select-folder.ps1', import.meta.url));
 const staticRoot = fileURLToPath(new URL('../dist/', import.meta.url));
 const launchIdPattern = /^\d+-\d+$/;
 const environmentKeyPattern = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -179,12 +180,14 @@ export function createApp({
   inspect = discoverWindowsLaunches,
   stop = stopWindowsLaunch,
   start = startWindowsLaunch,
+  selectFolder = selectWindowsFolder,
 } = {}) {
   const app = Fastify({ logger: false });
   let discoveryInFlight;
   const confirmedStopped = new Set();
   const startingRows = new Set();
   const startupAttempts = new Map();
+  let folderPickerOpen = false;
   function retainAttemptForRetry(attemptId, attempt) {
     attempt.finishedAt = Date.now();
     const expiry = setTimeout(() => {
@@ -259,25 +262,10 @@ export function createApp({
       return reply.code(500).send({ message: 'Не удалось остановить запуск.' });
     }
   });
-  app.post('/api/launches/:id/start', async (request, reply) => {
-    if (request.headers.origin !== ADDRESS) {
-      return reply.code(403).send({ message: 'Запуск разрешён только со страницы панели.' });
-    }
-    if (!String(request.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
-      return reply.code(415).send({ message: 'Запуск требует JSON-запрос.' });
-    }
-    const body = request.body && typeof request.body === 'object' ? request.body : {};
-    const keys = Object.keys(body);
-    if (!launchIdPattern.test(request.params.id)
-      || keys.some((key) => !['cwd', 'args', 'env'].includes(key))
-      || !validateStartSettings(body)
-      || !confirmedStopped.has(request.params.id)
-      || startingRows.has(request.params.id)) {
-      return reply.code(400).send({ message: 'Запуск требует подтверждённую остановленную строку и корректные настройки.' });
-    }
-    startingRows.add(request.params.id);
+  async function startProject(reply, body, rowId = null) {
+    if (rowId) startingRows.add(rowId);
     const attemptId = randomUUID();
-    const attempt = { rowId: request.params.id, pid: 0, status: 'running', message: '', finishedAt: 0 };
+    const attempt = { rowId, pid: 0, status: 'running', message: '', finishedAt: 0 };
     startupAttempts.set(attemptId, attempt);
     try {
       const result = await start(
@@ -287,7 +275,7 @@ export function createApp({
           onExit: ({ message }) => {
             if (attempt.status === 'running') {
               attempt.status = 'failed';
-              confirmedStopped.add(attempt.rowId);
+              if (rowId) confirmedStopped.add(rowId);
               attempt.message = actionErrorMessage(new Error(message), 'Не удалось запустить проект.');
               retainAttemptForRetry(attemptId, attempt);
             }
@@ -299,7 +287,7 @@ export function createApp({
       }
       if (!result.attemptId) startupAttempts.delete(attemptId);
       if (result.attemptId) attempt.pid = result.pid;
-      confirmedStopped.delete(request.params.id);
+      if (rowId && attempt.status !== 'failed') confirmedStopped.delete(rowId);
       return {
         status: 'started',
         pid: result.pid,
@@ -309,29 +297,85 @@ export function createApp({
       };
     } catch (error) {
       startupAttempts.delete(attemptId);
-      confirmedStopped.add(request.params.id);
+      if (rowId) confirmedStopped.add(rowId);
       app.log.error(error);
       return reply.code(500).send({ message: actionErrorMessage(error, 'Не удалось запустить проект.') });
     } finally {
-      startingRows.delete(request.params.id);
+      if (rowId) startingRows.delete(rowId);
+    }
+  }
+
+  async function requireLocalJson(request, reply) {
+    if (request.headers.origin !== ADDRESS) {
+      return reply.code(403).send({ message: 'Действие разрешено только со страницы панели.' });
+    }
+    if (String(request.headers['content-type'] ?? '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+      return reply.code(415).send({ message: 'Действие требует JSON-запрос.' });
+    }
+  }
+
+  function hasStartSettings(body) {
+    return validateStartSettings(body) && Object.keys(body).every((key) => ['cwd', 'args', 'env'].includes(key));
+  }
+
+  app.post('/api/project-folder', { onRequest: requireLocalJson }, async (_request, reply) => {
+    if (folderPickerOpen) return reply.code(409).send({ message: 'Окно выбора папки уже открыто.' });
+    folderPickerOpen = true;
+    try {
+      return { cwd: await selectFolder() };
+    } catch (error) {
+      app.log.error(error);
+      return reply.code(500).send({ message: 'Не удалось открыть окно выбора папки.' });
+    } finally {
+      folderPickerOpen = false;
     }
   });
-  app.get('/api/launches/:id/start-status/:attemptId', async (request, reply) => {
+  app.post('/api/launches', { onRequest: requireLocalJson }, async (request, reply) => {
+    const body = request.body;
+    if (!hasStartSettings(body)) return reply.code(400).send({ message: 'Некорректные настройки запуска.' });
+    const cwd = body.cwd.trim();
+    if (cwd.includes('\u0000') || !win32.isAbsolute(cwd) || win32.parse(cwd).root.length === 1) {
+      return reply.code(400).send({ message: 'Укажите полный путь к рабочей папке проекта.' });
+    }
+    return startProject(reply, body);
+  });
+  app.post('/api/launches/:id/start', { onRequest: requireLocalJson }, async (request, reply) => {
+    const rowId = request.params.id;
+    if (!launchIdPattern.test(rowId)
+      || !hasStartSettings(request.body)
+      || !confirmedStopped.has(rowId)
+      || startingRows.has(rowId)) {
+      return reply.code(400).send({ message: 'Запуск требует подтверждённую остановленную строку и корректные настройки.' });
+    }
+    return startProject(reply, request.body, rowId);
+  });
+
+  function startStatus(request, reply) {
     cleanupStartupAttempts();
-    if (!launchIdPattern.test(request.params.id)) {
+    const rowId = request.params.id ?? null;
+    if (rowId && !launchIdPattern.test(rowId)) {
       return reply.code(400).send({ message: 'Некорректный запуск.' });
     }
     const attempt = startupAttempts.get(request.params.attemptId);
-    if (!attempt || attempt.rowId !== request.params.id) {
+    if (!attempt || attempt.rowId !== rowId) {
       return reply.code(404).send({ message: 'Попытка запуска не найдена.' });
     }
     if (attempt.status === 'failed') {
       return { status: 'failed', message: attempt.message };
     }
     return { status: attempt.status };
-  });
+  }
+  app.get('/api/launches/start-status/:attemptId', startStatus);
+  app.get('/api/launches/:id/start-status/:attemptId', startStatus);
   app.setNotFoundHandler((_request, reply) => reply.sendFile('index.html'));
   return app;
+}
+
+async function selectWindowsFolder() {
+  const { stdout } = await run('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-STA', '-ExecutionPolicy', 'Bypass', '-File', folderPickerScript,
+  ], { windowsHide: true });
+  return JSON.parse(stdout).cwd;
 }
 
 export async function stopWindowsLaunch(id, { mode }) {

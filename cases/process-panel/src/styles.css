@@ -28,11 +28,16 @@ tbody tr:last-child td { border-bottom: 0; }
 .button:disabled { cursor: wait; opacity: .65; }
 .button--stop { color: #fff; background: #b23535; }
 .button--start { color: #fff; background: #22734b; }
+.button--secondary { color: #4a5873; background: #edf0f5; }
 .button--force { color: #fff; background: #8d2020; }
 .button--cancel { color: #4a5873; background: #edf0f5; margin-left: 6px; }
 .confirm { min-width: 260px; padding-top: 12px; }
-.confirm p, .row-error { color: #b23535; font-size: 12px; line-height: 1.4; margin: 8px 0; }
+.confirm p, .row-error { color: #b23535; font-size: 12px; line-height: 1.4; margin: 8px 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.project-launch { margin-bottom: 16px; max-width: 448px; }
 .start-settings { display: grid; min-width: 240px; gap: 8px; }
+.start-settings > .button { justify-self: start; }
+.start-settings__actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.table-card .start-settings__actions > .button { flex: 1; }
 .start-settings label { color: #68728b; display: grid; font-size: 11px; font-weight: 700; gap: 4px; }
 .start-settings input, .start-settings textarea { border: 1px solid #d5dbe7; border-radius: 6px; color: #172033; font: inherit; font-size: 12px; padding: 7px 8px; width: 100%; }
 .start-settings textarea { resize: vertical; }
