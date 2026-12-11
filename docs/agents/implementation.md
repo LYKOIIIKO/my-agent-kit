@@ -15,6 +15,7 @@ Follow this workflow for both `implement` and `implement-spec` in this repositor
 1. Commit the implementation before reviewing it. Review the committed changes against `main`.
 2. Fix and commit confirmed findings. Repeat the review for the affected areas.
 3. Prepare the description using the [`pr` skill](https://github.com/mattpocock/skills/blob/5beb35b040e3de97e54fa9e386d7e42d15c295c2/skills/engineering/pr/SKILL.md). Describe the changes, verification evidence, merge risk, and review findings.
+   Write the title and description of every pull request in Russian. Translate template headings into Russian. Before opening the pull request, check the language of the title and description.
 4. Open one pull request per ticket for `implement`. Open one pull request for the entire specification for `implement-spec`.
 5. Hand the pull request off to the owner for merging. Follow the [pull request rules](pull-requests.md).
 
