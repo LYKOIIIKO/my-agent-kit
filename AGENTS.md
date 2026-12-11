@@ -21,6 +21,8 @@ File new change requests as GitHub issues. Implement only on a separate, explici
 
 Before implementing a GitHub issue, read the [implementation workflow](docs/agents/implementation.md).
 
+When you receive a task from another chat, read the [task handoff guide](docs/agents/handoff.md).
+
 ## Pull requests
 
 Before taking any merge action, read the [pull request rules](docs/agents/pull-requests.md).
