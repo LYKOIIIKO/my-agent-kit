@@ -46,7 +46,7 @@ function processId(launchId: string) {
   return Number.isInteger(pid) ? pid : 0;
 }
 
-function showLaunch(launch: Launch) {
+function updateVisibleLaunch(launch: Launch) {
   launches.value = launches.value.some((item) => item.rowId === launch.rowId)
     ? launches.value.map((item) => item.rowId === launch.rowId ? launch : item)
     : [...launches.value, launch];
@@ -106,7 +106,7 @@ async function refresh() {
       if (current) {
         const stopped = { ...current, status: 'stopped' as const, ports: [] };
         stoppedRows.set(failed.rowId, stopped);
-        showLaunch(stopped);
+        updateVisibleLaunch(stopped);
       }
       actionErrors.value = { ...actionErrors.value, [failed.rowId]: failed.message };
     }
@@ -160,7 +160,7 @@ async function requestStop(launch: Launch, mode: 'graceful' | 'force') {
   }
 }
 
-function showStartedProject(launch: Launch, result: StartedProject, restartId?: string) {
+function registerStartedProject(launch: Launch, result: StartedProject, restartId?: string) {
   const { rowId } = launch;
   const discovered = launches.value.find((item) => item.status === 'running' && processId(item.id) === result.pid);
   const running: Launch = {
@@ -184,7 +184,7 @@ function showStartedProject(launch: Launch, result: StartedProject, restartId?: 
   projectNamesByRow.set(rowId, running.name);
   stoppedRows.delete(rowId);
   rowSnapshots.set(rowId, running);
-  showLaunch(running);
+  updateVisibleLaunch(running);
   changeVersion += 1;
 }
 
@@ -195,11 +195,11 @@ async function startLaunch(launch: Launch) {
   try {
     const restartId = restartIdsByRow.get(launch.rowId);
     const result = await requestStart(settingsFor(launch.rowId), restartId);
-    showStartedProject(launch, result, restartId);
+    registerStartedProject(launch, result, restartId);
   } catch (reason) {
     const stopped = { ...launch, status: 'stopped' as const, ports: [] };
     stoppedRows.set(launch.rowId, stopped);
-    showLaunch(stopped);
+    updateVisibleLaunch(stopped);
     actionErrors.value = {
       ...actionErrors.value,
       [launch.rowId]: reason instanceof Error ? reason.message : 'Не удалось запустить проект.',
@@ -213,7 +213,7 @@ function addStartedProject(settings: LaunchSettings, result: StartedProject) {
   const rowId = crypto.randomUUID();
   const name = result.projectName || `npm run dev · PID ${result.pid}`;
   settingsByRow[rowId] = settings;
-  showStartedProject({ id: rowId, rowId, name, status: 'running', ports: [] }, result);
+  registerStartedProject({ id: rowId, rowId, name, status: 'running', ports: [] }, result);
 }
 
 function stopLaunch(launch: Launch) { void requestStop(launch, 'graceful'); }
