@@ -17,6 +17,8 @@ Write agent-facing files in English. Write each case's `GLOSSARY.md` in Russian.
 
 ## Implementation
 
+File new change requests as GitHub issues. Implement only on a separate, explicit request with the issue number.
+
 Before implementing a GitHub issue, read the [implementation workflow](docs/agents/implementation.md).
 
 ## Pull requests
